@@ -44,10 +44,13 @@ setup(
     version=django_admin_smoke_tests.__version__,
     description="Runs some quick tests on your admin site objects to make sure \
 there aren't non-existant fields listed, etc.",
+    long_description=open("README.rst").read() + "\n\n" + open("CHANGELOG.rst").read(),
+    long_description_content_type="text/x-rst",
     author="Seán Hayes",
     author_email="sean@seanhayes.name",
     classifiers=[
         "Development Status :: 3 - Alpha",
+        "Framework :: Django",
         "Intended Audience :: Developers",
         "License :: OSI Approved :: BSD License",
         "Programming Language :: Python",
