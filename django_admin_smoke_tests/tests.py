@@ -78,6 +78,20 @@ class AdminSiteSmokeTestMixin(AssertElementMixin):
     strict_mode = False
     print_responses = False
 
+    # Limit how many lookup choices are requested per list_filter in
+    # test_changelist_filters_view. Every choice exercises the same code
+    # path, so on filters with hundreds of data-driven choices (e.g. one
+    # per category) testing a handful is enough. None tests all choices.
+    max_filter_choices = None
+
+    # Split the tested modeladmins into num_shards deterministic slices so
+    # large projects can spread the smoke tests over parallel CI workers.
+    # Define one subclass per shard, each with a distinct shard_index
+    # (0 <= shard_index < num_shards). Every modeladmin lands in exactly
+    # one shard. None runs everything in a single class.
+    num_shards = None
+    shard_index = None
+
     single_attributes = ["date_hierarchy"]
     iter_attributes = [
         "filter_horizontal",
@@ -153,6 +167,15 @@ class AdminSiteSmokeTestMixin(AssertElementMixin):
                     f"using only modeladmin {missing_modeladmins}",
                     UserWarning,
                 )
+
+        if cls.num_shards is not None:
+            if cls.shard_index is None or not 0 <= cls.shard_index < cls.num_shards:
+                raise ValueError(
+                    f"shard_index must be in range(num_shards), got "
+                    f"shard_index={cls.shard_index} num_shards={cls.num_shards}"
+                )
+            modeladmins = sorted(modeladmins, key=lambda ma: model_path(ma[0]))
+            modeladmins = modeladmins[cls.shard_index :: cls.num_shards]
 
         return modeladmins
 
@@ -248,7 +271,7 @@ class AdminSiteSmokeTestMixin(AssertElementMixin):
                 return cls.create_models(model, model_admin, quantity)
             except Exception as e:
                 warning_string = f"Not able to create {model_path(model)} data for {model_admin} creation."
-                logging.exception(e, warning_string)
+                logging.exception(warning_string)
                 warnings.warn(warning_string)
                 if cls.strict_mode:
                     raise ModelAdminCreationException(
@@ -421,7 +444,14 @@ class AdminSiteSmokeTestMixin(AssertElementMixin):
             response = self.client.get(url, follow=True)
 
             self.print_response(response, model, model_admin, "changelist")
-            self.changelist_view_asserts(model, model_admin, response)
+            self.changelist_view_asserts(
+                model,
+                model_admin,
+                response,
+                has_change_permission=model_admin.has_change_permission(
+                    request, obj=None
+                ),
+            )
             return response
 
     def get_site_header(self, response):
@@ -429,7 +459,9 @@ class AdminSiteSmokeTestMixin(AssertElementMixin):
             return response.context_data["site_header"]
         return "Django administration"
 
-    def changelist_view_asserts(self, model, model_admin, response):
+    def changelist_view_asserts(
+        self, model, model_admin, response, has_change_permission
+    ):
         self.assertIn(response.status_code, [200])
         self.assertHeader(
             response,
@@ -437,10 +469,13 @@ class AdminSiteSmokeTestMixin(AssertElementMixin):
             f"{self.get_site_header(response)}"
             "</a>"
         )
+        header_text = (
+            f"Select {model._meta.verbose_name} to change"
+            if has_change_permission
+            else f"Select {model._meta.verbose_name} to view"
+        )
         self.assertElementContains(
-            response,
-            "div[id=content] h1",
-            f"<h1>Select {model._meta.verbose_name} to change</h1>",
+            response, "div[id=content] h1", f"<h1>{header_text}</h1>"
         )
 
     @for_all_model_admins
@@ -470,6 +505,8 @@ class AdminSiteSmokeTestMixin(AssertElementMixin):
                     ]
                 else:
                     raise Exception(f"Unknown filter type: {filter}")
+                if self.max_filter_choices is not None:
+                    filters = filters[: self.max_filter_choices]
                 for key, value in filters:
                     response = self.client.get(
                         reverse(
@@ -481,7 +518,14 @@ class AdminSiteSmokeTestMixin(AssertElementMixin):
                     self.print_response(
                         response, model, model_admin, "changelist_filters"
                     )
-                    self.changelist_view_asserts(model, model_admin, response)
+                    self.changelist_view_asserts(
+                        model,
+                        model_admin,
+                        response,
+                        has_change_permission=model_admin.has_change_permission(
+                            request, obj=None
+                        ),
+                    )
 
     @for_all_model_admins
     def test_changelist_view_search(self, model, model_admin):
@@ -500,7 +544,14 @@ class AdminSiteSmokeTestMixin(AssertElementMixin):
                 + "?q=test",
                 follow=True,
             )
-            self.changelist_view_asserts(model, model_admin, response)
+            self.changelist_view_asserts(
+                model,
+                model_admin,
+                response,
+                has_change_permission=model_admin.has_change_permission(
+                    request, obj=None
+                ),
+            )
             self.print_response(response, model, model_admin, "changelist_view_search")
             self.changelist_view_search_asserts(model, model_admin, response)
             return response
@@ -622,7 +673,7 @@ class AdminSiteSmokeTestMixin(AssertElementMixin):
 
         # Get form and use it to create POST data
         request = self.post_request(model, model_admin)
-        form = model_admin.get_form(request)
+        form = model_admin.get_form(request, change=True)
         self.client.force_login(self.superuser)
         if model_admin.has_change_permission(request):
             url = reverse(

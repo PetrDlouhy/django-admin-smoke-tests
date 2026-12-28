@@ -5,6 +5,7 @@ import django
 from assert_element import AssertElementMixin
 from categories.models import Category
 from django.contrib import admin
+from django.contrib.admin import SimpleListFilter
 from django.contrib.auth import get_user_model
 from django.core.exceptions import FieldError
 from django.test import TestCase
@@ -22,6 +23,7 @@ from .admin import (
     ForbiddenPostAdmin,
     ListFilter,
     PostAdmin,
+    ReadonlyPostAdmin,
 )
 from .models import (
     Channel,
@@ -32,6 +34,7 @@ from .models import (
     HasPrimaryUUID,
     Post,
     ProxyChannel,
+    ReadonlyPost,
     expected_exception,
 )
 
@@ -43,12 +46,17 @@ class AdminSiteSmokeTest(AdminSiteSmokeTestMixin, TestCase):
     fixtures = []
     exclude_apps = ["auth"]
     exclude_modeladmins = [FailPostAdmin, "ForbiddenPostAdmin"]
-    only_modeladmins = [ChannelAdmin, PostAdmin]
+    only_modeladmins = [ChannelAdmin, PostAdmin, ReadonlyPostAdmin]
 
 
 class FailAdminSiteSmokeTest(AdminSiteSmokeTestMixin, TestCase):
     fixtures = []
-    exclude_modeladmins = [ForbiddenPostAdmin, PostAdmin, "test_project.ChannelAdmin"]
+    exclude_modeladmins = [
+        ForbiddenPostAdmin,
+        PostAdmin,
+        "test_project.ChannelAdmin",
+        ReadonlyPostAdmin,
+    ]
 
     def setUp(self):
         FailPost.objects.create(
@@ -91,7 +99,7 @@ class FailAdminSiteSmokeTest(AdminSiteSmokeTestMixin, TestCase):
 class ForbiddenAdminSiteSmokeTest(AdminSiteSmokeTestMixin, TestCase):
     strict_mode = True
     fixtures = []
-    exclude_modeladmins = [FailPostAdmin, PostAdmin, ChannelAdmin]
+    exclude_modeladmins = [FailPostAdmin, PostAdmin, ChannelAdmin, ReadonlyPostAdmin]
     print_responses = True
 
 
@@ -214,6 +222,29 @@ class UnitTestMixin(AssertElementMixin, TestCase):
         ):
             test_class.prepare_models(ExceptionChannel, ChannelAdmin)
 
+    def test_prepare_models_failure_logs_real_exception(self):
+        """The log record must carry the creation error itself.
+
+        Regression: ``logging.exception(e, warning_string)`` used the exception
+        as the format string, so rendering the record raised TypeError and the
+        real error never reached the output.
+        """
+
+        class MyAdminSiteSmokeTest(AdminSiteSmokeTest):
+            recipes_prefix = "foo"
+
+        test_class = MyAdminSiteSmokeTest()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with self.assertLogs(level="ERROR") as logs:
+                test_class.prepare_models(ExceptionChannel, ChannelAdmin)
+        record = logs.records[0]
+        self.assertIn(
+            "Not able to create test_project.main.models.ExceptionChannel data",
+            record.getMessage(),
+        )
+        self.assertIs(record.exc_info[1], expected_exception)
+
     def test_prepare_models_error(self):
         class MyAdminSiteSmokeTest(AdminSiteSmokeTest):
             recipes_prefix = "foo"
@@ -226,7 +257,7 @@ class UnitTestMixin(AssertElementMixin, TestCase):
             "test_project.main.models.ExceptionChannel data",
         ) as e:
             test_class.prepare_models(ExceptionChannel, ChannelAdmin)
-        self.assertEquals(e.exception.original_exception, expected_exception)
+        self.assertEqual(e.exception.original_exception, expected_exception)
 
     def test_prepare_models_recipe(self):
         class MyAdminSiteSmokeTest(AdminSiteSmokeTest):
@@ -235,7 +266,7 @@ class UnitTestMixin(AssertElementMixin, TestCase):
         test_class = MyAdminSiteSmokeTest()
         channels = test_class.prepare_models(Channel, ChannelAdmin)
         self.assertTrue(isinstance(channels[0], Channel))
-        self.assertEquals(channels[0].text, "Created by recipe")
+        self.assertEqual(channels[0].text, "Created by recipe")
 
     def test_get_absolute_url(self):
         self.test_class.get_absolute_url_func(
@@ -313,7 +344,7 @@ class UnitTestMixin(AssertElementMixin, TestCase):
         )
         with open("response.html", "w") as f:
             f.write(response.content.decode("utf-8"))
-        self.assertEquals(hasattr(response, "context_data"), False)
+        self.assertEqual(hasattr(response, "context_data"), False)
         autofocus_string = "" if django.VERSION >= (4, 2) else ' autofocus=""'
         self.assertElementContains(
             response,
@@ -363,13 +394,13 @@ class UnitTestMixin(AssertElementMixin, TestCase):
 
     def test_get_instance(self):
         channel = baker.make("Channel")
-        self.assertEquals(
+        self.assertEqual(
             self.test_class.get_instance(Channel, dict(self.sites)[Channel]),
             channel,
         )
 
     def test_get_instance_superuser(self):
-        self.assertEquals(
+        self.assertEqual(
             self.test_class.get_instance(User, dict(self.sites)[User]),
             None,
         )
@@ -453,10 +484,95 @@ class UnitTestMixinNoInstances(TestCase):
                 "using only modeladmin ['foo_modeladmin']",
             )
         modeladmins = OnlySmokeTest.get_modeladmins()
-        self.assertEqual(len(modeladmins), 6)
+        self.assertEqual(len(modeladmins), 7)
         print(modeladmins)
         model_list = list(zip(*modeladmins))[0]
         self.assertSetEqual(
             set(model_list),
-            {Channel, Post, FailPost, ForbiddenPost, HasPrimarySlug, HasPrimaryUUID},
+            {
+                Channel,
+                Post,
+                FailPost,
+                ForbiddenPost,
+                HasPrimarySlug,
+                HasPrimaryUUID,
+                ReadonlyPost,
+            },
         )
+
+
+class ManyChoicesFilter(SimpleListFilter):
+    title = "many_choices"
+    parameter_name = "many_choices"
+
+    def lookups(self, request, model_admin):
+        return [(str(i), f"choice {i}") for i in range(5)]
+
+    def queryset(self, request, queryset):
+        return queryset
+
+
+class MaxFilterChoicesTest(AssertElementMixin, TestCase):
+    class ManyChoicesPostAdmin(PostAdmin):
+        list_filter = (ManyChoicesFilter,)
+
+    def _request_count(self, test_class_attrs):
+        test_class = type(
+            "SmokeTest", (AdminSiteSmokeTest,), test_class_attrs
+        )()
+        test_class.setUp()
+        test_class.client = self.client
+        calls = []
+        original_get = test_class.client.get
+
+        def counting_get(*args, **kwargs):
+            # Redirect-following re-enters client.get without follow=True;
+            # count only the top-level requests the smoke test issues.
+            if kwargs.get("follow"):
+                calls.append(args[0])
+            return original_get(*args, **kwargs)
+
+        test_class.client.get = counting_get
+        test_class.changelist_filters_view_func(
+            Post, self.ManyChoicesPostAdmin(Post, admin.site)
+        )
+        return len(calls)
+
+    def test_all_choices_requested_by_default(self):
+        self.assertEqual(self._request_count({}), 5)
+
+    def test_max_filter_choices_caps_requests(self):
+        self.assertEqual(self._request_count({"max_filter_choices": 2}), 2)
+
+
+class ShardingTest(TestCase):
+    def _shard_class(self, index, shards=3):
+        return type(
+            f"ShardSmokeTest{index}",
+            (AdminSiteSmokeTest,),
+            {"num_shards": shards, "shard_index": index},
+        )
+
+    def test_shards_partition_modeladmins(self):
+        full = AdminSiteSmokeTest.get_modeladmins()
+        sharded = []
+        for index in range(3):
+            shard = self._shard_class(index).get_modeladmins()
+            self.assertLess(len(shard), len(full))
+            sharded.extend(shard)
+        self.assertEqual(len(sharded), len(full))
+        self.assertSetEqual(
+            {model for model, _ in sharded}, {model for model, _ in full}
+        )
+
+    def test_sharding_is_deterministic(self):
+        self.assertEqual(
+            self._shard_class(1).get_modeladmins(),
+            self._shard_class(1).get_modeladmins(),
+        )
+
+    def test_invalid_shard_index_raises(self):
+        with self.assertRaises(ValueError):
+            self._shard_class(None).get_modeladmins()
+        with self.assertRaises(ValueError):
+            self._shard_class(3).get_modeladmins()
